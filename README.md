@@ -141,3 +141,7 @@ python3 scripts/check-upstream.py --test-signatures
 # Run Nix flake signature verification check locally
 nix flake check
 ```
+
+### GitHub Actions Workflows
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Runs ShellCheck + Python lint, `nix flake check` (all 37 signatures), headless `--check-tls` smoke tests on all 4 Nix presets + hardened override, and a generic Ubuntu `install-linux.sh` + `--uninstall` smoke test.
+- [`.github/workflows/check-upstream.yml`](.github/workflows/check-upstream.yml): Checks daily for new upstream Bluzyrino Linux releases, runs `--test-signatures` automatically when an update drops, and opens/updates a single tracking GitHub Issue with the new SHA-256, Nix SRI hash, and signature status.

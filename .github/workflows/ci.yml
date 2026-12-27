@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-scripts:
+    name: Lint scripts & patcher
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check bash syntax and ShellCheck
+        run: |
+          bash -n scripts/install-linux.sh
+          shellcheck -S warning scripts/install-linux.sh
+
+      - name: Check Python syntax and CLI options
+        run: |
+          python3 -m py_compile patcher/patch-bluzyrino.py scripts/check-upstream.py
+          python3 patcher/patch-bluzyrino.py --list
+
+      - name: Verify no personal local paths leaked into tracked files
+        run: |
+          if grep -rnE '/home/[a-zA-Z0-9_-]+|/Users/[a-zA-Z0-9_-]+' . --exclude-dir=.git --exclude-dir=.github; then
+            echo "Found hardcoded personal path in repository!" >&2
+            exit 1
+          fi
+
+  nix-check:
+    name: Nix flake check & smoke tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Run nix flake check (includes all 37 structural ELF signatures)
+        run: nix flake check --print-build-logs
+
+      - name: Build and smoke-test default (badgeless) and full packages
+        run: |
+          for target in .#default .#full .#twitch-only .#no-badges; do
+            echo "=== Building $target ==="
+            out="$(nix build "$target" --no-link --print-out-paths)"
+            test -f "$out/share/applications/app.bluzyrino.private.desktop"
+            test -f "$out/share/icons/hicolor/256x256/apps/app.bluzyrino.private.png"
+            QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic "$out/bin/bluzyrino" --check-tls
+          done
+
+      - name: Build and smoke-test all-features hardened override
+        run: |
+          out="$(nix build --impure --no-link --print-out-paths --expr '
+            let f = builtins.getFlake (toString ./.);
+            in f.packages.x86_64-linux.default.override {
+              disableFeatures = f.lib.allFeatures;
+              extraEnv = { QT_SCALE_FACTOR = "1.0"; };
+            }
+          ')"
+          QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=generic "$out/bin/bluzyrino" --check-tls
+
+  generic-linux-smoke:
+    name: Generic Linux installer smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run install-linux.sh (badgeless default)
+        run: |
+          ./scripts/install-linux.sh --preset badgeless
+          test -x "$HOME/.local/bin/bluzyrino"
+          test -x "$HOME/.local/opt/bluzyrino/usr/bin/Bluzyrino"
+          test -f "$HOME/.local/share/applications/app.bluzyrino.private.desktop"
+          test -f "$HOME/.local/share/icons/hicolor/256x256/apps/app.bluzyrino.private.png"
+
+      - name: Verify uninstall cleans up all files
+        run: |
+          ./scripts/install-linux.sh --uninstall
+          test ! -e "$HOME/.local/bin/bluzyrino"
+          test ! -e "$HOME/.local/opt/bluzyrino"
+          test ! -e "$HOME/.local/share/applications/app.bluzyrino.private.desktop"

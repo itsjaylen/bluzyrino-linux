@@ -1,0 +1,126 @@
+name: Check Upstream Bluzyrino
+
+on:
+  schedule:
+    # Check daily at 08:00 UTC
+    - cron: "0 8 * * *"
+  workflow_dispatch:
+    inputs:
+      force_test_signatures:
+        description: "Run --test-signatures even if upstream version matches pinned version"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: check-upstream-bluzyrino
+  cancel-in-progress: true
+
+jobs:
+  check-upstream:
+    name: Check upstream release & test signatures
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check upstream release manifest / headers
+        id: check
+        run: |
+          set +e
+          output="$(python3 scripts/check-upstream.py 2>&1)"
+          code=$?
+          set -e
+          echo "$output"
+          {
+            echo "status_code=$code"
+            echo "report<<EOF"
+            echo "$output"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+          if [[ "$code" -ne 0 && "$code" -ne 10 ]]; then
+            echo "Unexpected error checking upstream (exit $code)" >&2
+            exit "$code"
+          fi
+
+      - name: Test all 37 structural signatures on upstream release
+        id: sigtest
+        if: steps.check.outputs.status_code == '10' || inputs.force_test_signatures == true
+        run: |
+          set +e
+          output="$(python3 scripts/check-upstream.py --test-signatures 2>&1)"
+          code=$?
+          set -e
+          echo "$output"
+          {
+            echo "passed=$([[ "$code" -eq 0 || "$code" -eq 10 ]] && echo true || echo false)"
+            echo "log<<EOF"
+            echo "$output"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Open or update GitHub issue when an upstream update is available
+        if: steps.check.outputs.status_code == '10'
+        uses: actions/github-script@v7
+        env:
+          CHECK_REPORT: ${{ steps.check.outputs.report }}
+          SIG_PASSED: ${{ steps.sigtest.outputs.passed }}
+          SIG_LOG: ${{ steps.sigtest.outputs.log }}
+        with:
+          script: |
+            const report = process.env.CHECK_REPORT || "";
+            const sigPassed = process.env.SIG_PASSED === "true";
+            const sigLog = process.env.SIG_LOG || "";
+            const verMatch = report.match(/Upstream version:\s*([^\s(]+)/);
+            const version = verMatch ? verMatch[1] : "unknown";
+            const title = `Upstream Bluzyrino update detected: ${version}`;
+
+            const body = [
+              `A new upstream Bluzyrino Linux release was detected (**${version}**).`,
+              "",
+              `### Signature Dry-Run Status: ${sigPassed ? "PASSED (all 37 signatures matched uniquely)" : "FAILED (signature drift detected — manual review required)"}`,
+              "",
+              "### Upstream Check Output",
+              "```text",
+              report.trim(),
+              "```",
+              "",
+              "### Structural Signature Test Output",
+              "```text",
+              sigLog.trim().slice(-6000),
+              "```",
+              "",
+              "### Next Steps",
+              "1. Inspect the new binary / diff against 3.0.1.",
+              "2. Update `version`, `appimageHash`, and `PINNED_VERSIONS` in `nix/package.nix`, `patcher/patch-bluzyrino.py`, `scripts/install-linux.sh`, and `scripts/check-upstream.py`.",
+              "3. Run `nix flake check` to verify all signatures and packages."
+            ].join("\n");
+
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "open",
+              per_page: 50
+            });
+            const existing = issues.find(i => i.title.startsWith("Upstream Bluzyrino update detected:"));
+            if (existing) {
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.number,
+                title,
+                body
+              });
+              core.info(`Updated existing issue #${existing.number}`);
+            } else {
+              const created = await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body
+              });
+              core.info(`Created issue #${created.data.number}`);
+            }
