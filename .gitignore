@@ -1,0 +1,5 @@
+result
+result-*
+*.AppImage
+*.AppImage.tmp
+squashfs-root/
